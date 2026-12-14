@@ -1,0 +1,77 @@
+---
+alwaysApply: true
+---
+# Data flow: Server Components read, Server Actions write, zod validates
+
+## Query helpers: the only way to touch the database
+
+**ALL data fetching AND ALL mutations must go through helper functions in the `src/lib/db/queries/` directory** (e.g. [decks.ts](mdc:src/lib/db/queries/decks.ts)). No exceptions.
+
+- These helpers are the **only** code that may use Drizzle via `getDb()` from [index.ts](mdc:src/lib/db/index.ts).
+- Server Components, Server Actions, Route Handlers, layouts, and any other code outside `src/lib/db/queries/` must **never** import `getDb()` / `@/lib/db` or build Drizzle queries (`db.select`, `db.insert`, `db.update`, `db.delete`, `db.query`, `db.transaction`) inline. They only call query helpers.
+- Reads use `get*`/`list*` helpers (e.g. `getDeck(userId, deckId)`); writes use `insert*`/`update*`/`delete*` helpers (e.g. `insertDeck(userId, data)`, `updateCard(userId, cardId, data)`).
+- Organize helpers by table/domain, one file per area (`queries/decks.ts`, `queries/cards.ts`, ...), each starting with `import "server-only";`.
+- Before writing new data access code, check `src/lib/db/queries/` for an existing helper and reuse or extend it instead of duplicating queries. If none exists, add a new helper there first, then call it.
+- Every helper takes `userId` as its first, required parameter and enforces user scoping internally; see [clerk-auth-data-isolation.mdc](mdc:.cursor/rules/clerk-auth-data-isolation.mdc).
+
+## Data retrieval: Server Components only
+
+- All data retrieval must happen in **Server Components** (async components/pages/layouts), by calling read helpers from `src/lib/db/queries/`.
+- Pass the fetched data to Client Components as props. Do not fetch data in Client Components (no `useEffect` fetching, no SWR/React Query against our own data, no client calls to Route Handlers just to read data).
+- Do not create Route Handlers (`route.ts`) for reading app data that a Server Component can read directly.
+
+## Mutations: Server Actions only
+
+- Every insert, update, or delete in the database must be done through a **Server Action** (`"use server"`). Never mutate from Server Components, Route Handlers, or Client Components directly.
+- Put actions in dedicated files (e.g. `actions.ts` next to the route, or `src/lib/actions/*.ts`) with `"use server"` at the top. Actions must perform writes only by calling mutation helpers in `src/lib/db/queries/` (e.g. `insertDeck`, `updateCard`); never write Drizzle queries or call `getDb()` inline in an action.
+- Client Components invoke Server Actions (via event handlers, `useTransition`, or `useActionState`), passing **typed objects**, not `FormData`.
+- After a mutation, refresh the UI with `revalidatePath` / `revalidateTag` (or `redirect`) as appropriate.
+- Authentication and per-user scoping inside every action still apply; see [clerk-auth-data-isolation.mdc](mdc:.cursor/rules/clerk-auth-data-isolation.mdc).
+
+## Validation: always zod
+
+- All data validation must use **zod**. Install it if missing: `npm install zod`.
+- Every Server Action must validate **all** its input with zod before doing anything else (auth check aside), using `schema.safeParse(input)` (or `parse` inside a try/catch). Never trust the TypeScript type alone; types are erased at runtime.
+- Define the zod schema first and derive the TypeScript type from it: `type CreateDeckInput = z.infer<typeof createDeckSchema>`. Do not hand-write a parallel type.
+- Server Action parameters must be typed with that inferred type (or a plain object type), e.g. `async function createDeck(input: CreateDeckInput)`.
+- **Do NOT use `FormData` as the type of a Server Action parameter.** Convert form values to a typed object on the client and pass that object. If a `<form action>` is used, wrap it in a handler that builds the typed object; the action itself accepts the typed object only.
+- Do not accept `userId` in action input (see the Clerk rule); the schema must not include it.
+- Return a typed result for failures (e.g. `{ success: false, error: ... }` from `safeParse` issues, using `z.flattenError` / `error.issues`) or throw; never silently continue on invalid input.
+- Share schemas between client forms and actions by placing them in a module without server-only imports (e.g. `src/lib/validation/*.ts`), so forms can reuse them for UX while the server remains the source of truth.
+
+## Example
+
+```ts
+// src/lib/validation/deck.ts
+import { z } from "zod";
+
+export const createDeckSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  description: z.string().trim().max(500).optional(),
+});
+export type CreateDeckInput = z.infer<typeof createDeckSchema>;
+```
+
+```ts
+// src/app/decks/actions.ts
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { revalidatePath } from "next/cache";
+import { createDeckSchema, type CreateDeckInput } from "@/lib/validation/deck";
+import { insertDeck } from "@/lib/db/queries/decks";
+
+export async function createDeck(input: CreateDeckInput) {
+  const { userId } = await auth();
+  if (!userId) return { success: false as const, error: "Unauthorized" };
+
+  const parsed = createDeckSchema.safeParse(input);
+  if (!parsed.success) {
+    return { success: false as const, error: "Invalid input" };
+  }
+
+  await insertDeck(userId, parsed.data);
+  revalidatePath("/decks");
+  return { success: true as const };
+}
+```

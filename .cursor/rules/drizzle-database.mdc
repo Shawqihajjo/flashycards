@@ -1,0 +1,24 @@
+---
+description: All database interaction must go through the Drizzle schema and query builder
+alwaysApply: true
+---
+# Database access: always Drizzle
+
+All database interaction must use the Drizzle schema and Drizzle queries. Do not write raw SQL strings, use `pg` / `Pool` directly for queries, or add another ORM/query library.
+
+## Source of truth
+
+- Schema: [schema.ts](mdc:src/lib/db/schema.ts) defines every table (`decks`, `cards`), relations, and the inferred types (`Deck`, `NewDeck`, `Card`, `NewCard`).
+- Client: [index.ts](mdc:src/lib/db/index.ts) exports `getDb()` (Drizzle instance bound to the schema) and `schema`.
+- Config: [drizzle.config.ts](mdc:drizzle.config.ts) drives migrations.
+
+## Rules
+
+- Get the database with `getDb()` from `@/lib/db`; never create your own `Pool`/client.
+- Reference tables and columns via the schema objects (e.g. `decks.userId`), not string names.
+- Use Drizzle query APIs: `db.select().from(...)`, `db.insert(...)`, `db.update(...)`, `db.delete(...)`, or the relational `db.query.<table>.findMany/findFirst` (with `with:` for relations).
+- Build conditions with Drizzle operators (`eq`, `and`, `or`, `inArray`, `desc`, etc. from `drizzle-orm`). Use the `sql` template tag only for small expressions Drizzle lacks, always with parameterized values, never string concatenation.
+- Use the inferred types (`Deck`, `NewDeck`, `Card`, `NewCard`) instead of hand-written row types.
+- Schema changes: edit `schema.ts` first, then generate/apply migrations with drizzle-kit (`npx drizzle-kit generate` / `migrate` or `push`). Never alter tables by hand-written SQL outside of drizzle-kit migrations.
+- Scope data by the Clerk user: queries on `decks` must filter by `userId`, and card access must be verified through its owning deck.
+- Database code runs server-side only (Server Components, Server Actions, Route Handlers); never import `@/lib/db` into client components.

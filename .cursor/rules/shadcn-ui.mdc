@@ -1,0 +1,65 @@
+---
+alwaysApply: true
+---
+# shadcn/ui ONLY for all UI
+
+**ONLY shadcn/ui components may be used for the UI in this project. ABSOLUTELY NO custom UI may be created.**
+
+This is a hard rule with no exceptions unless the user explicitly requests one in the current conversation.
+
+## Strict prohibitions
+
+- NEVER hand-roll UI primitives or components: no custom buttons, inputs, textareas, selects, checkboxes, switches, dialogs, modals, dropdowns, popovers, tooltips, tabs, cards, badges, alerts, avatars, skeletons, tables, forms, labels, separators, etc.
+- NEVER style raw HTML elements (`<button>`, `<input>`, `<dialog>`, `<select>`, etc.) to act as UI controls. If it looks or behaves like a UI component, it must be the shadcn/ui component.
+- NEVER wrap or re-skin shadcn/ui components into a new custom "design system" component that replaces them. Use the shadcn/ui components directly.
+- NEVER add another component library (MUI, Chakra, Mantine, Ant Design, Radix Themes, Headless UI, daisyUI, etc.) or hand-written CSS component classes.
+- NEVER edit the visual design of files in `components/ui/` beyond what the shadcn CLI generates, unless the user explicitly asks.
+- If no shadcn/ui component exists for a need, STOP and ask the user instead of building a custom one.
+
+## What IS allowed
+
+- Composing pages and features out of installed shadcn/ui components.
+- Tailwind utility classes for layout and spacing (flex, grid, gap, padding, margin, width, responsive behavior) around shadcn/ui components.
+- Plain structural/semantic HTML (`<main>`, `<section>`, `<header>`, `<div>`, headings, paragraphs) purely for page layout and text, never as a substitute for a component.
+
+## Initialization
+
+If shadcn/ui is not initialized in the project (no `components.json` at the project root), initialize it with:
+
+```bash
+npx shadcn@latest init
+```
+
+## Installing components
+
+If a component you need is not yet installed (check `components/ui/`), install it with `npx shadcn@latest add <component>`. For example, to install the button component:
+
+```bash
+npx shadcn@latest add button
+```
+
+## Guidelines
+
+- Always check `components/ui/` (or the path configured in `components.json`) before creating or installing a component.
+- Import installed components from the configured alias (e.g. `@/components/ui/button`).
+- Compose pages and features from shadcn/ui components; use Tailwind utility classes for layout only.
+
+## Clerk: sign in and sign up
+
+- ALL Clerk sign-in and sign-up triggers MUST be shadcn/ui `Button` components (from `@/components/ui/button`). Never use Clerk's unstyled default buttons or any custom-styled button.
+- Sign in and sign up MUST launch in a **modal**. Use Clerk's `<SignInButton mode="modal">` and `<SignUpButton mode="modal">`, with the shadcn/ui `Button` as the child:
+
+```tsx
+import { SignInButton, SignUpButton } from "@clerk/nextjs";
+import { Button } from "@/components/ui/button";
+
+<SignInButton mode="modal">
+  <Button variant="ghost">Sign in</Button>
+</SignInButton>
+<SignUpButton mode="modal">
+  <Button>Sign up</Button>
+</SignUpButton>
+```
+
+- Always set `mode="modal"` explicitly. Never use redirect mode (the default) and never link buttons to a standalone sign-in/sign-up page as the primary flow.
+- Do not build custom sign-in or sign-up forms (no `useSignIn` / `useSignUp` custom flows). Use Clerk's modal components.

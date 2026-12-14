@@ -1,0 +1,56 @@
+---
+alwaysApply: true
+---
+# Auth: Clerk only, and strict per-user data isolation
+
+All authentication is handled by Clerk (`@clerk/nextjs`). A user must **only** be able to read, create, update, or delete data that belongs to them. Never expose, accept, or act on another user's data.
+
+## Authentication
+
+- Use Clerk for everything auth-related. Do not build custom sessions, JWTs, password handling, cookies, or a `users` table. Do not add another auth library.
+- Middleware lives in [proxy.ts](mdc:src/proxy.ts) (`clerkMiddleware`). This app has **no** sign-in or sign-up pages; sign in / sign up happen through Clerk modals (`<SignInButton mode="modal">` / `<SignUpButton mode="modal">`) on the homepage (`/`).
+- Get the current user on the server with `auth()` from `@clerk/nextjs/server` (it is async: `const { userId } = await auth()`). Use `currentUser()` only when profile data is genuinely needed.
+- Do not use client-side Clerk hooks (`useUser`, `useAuth`) to make authorization decisions; they are for UI only.
+- `clerkMiddleware()` alone does **not** protect routes. Every Server Component page, Server Action, and Route Handler that touches user data must check `userId` itself, and return/redirect when it is null (`redirect("/")` to the homepage for pages, since that is where the sign in / sign up buttons are; never redirect to a `/sign-in` page, it does not exist; 401 for Route Handlers, thrown error or error result for Server Actions).
+
+## Identity comes from the session, never from the client
+
+- The owner of data is always the `userId` from `auth()`. Never take `userId` from request bodies, query params, route params, form fields, headers, or Server Action arguments.
+- When inserting a deck, set `userId` from `auth()`; never from user input. Strip/ignore any client-supplied `userId`.
+- Treat all IDs from the client (`deckId`, `cardId`, file keys) as untrusted: knowing an ID must never grant access.
+
+## Database access (with Drizzle, see [drizzle-database.mdc](mdc:.cursor/rules/drizzle-database.mdc))
+
+- Every query on `decks` must include `eq(decks.userId, userId)`, including selects, updates, deletes, and lookups by `id`. Example: `and(eq(decks.id, deckId), eq(decks.userId, userId))`.
+- `cards` has no `userId`; ownership is through its deck. Every card read or write must be verified against the owning deck's `userId`:
+  - Reads: join/relational query through `decks` filtered by `userId`, or first confirm the deck belongs to the user.
+  - Creating a card: confirm the target `deckId` belongs to the user before inserting.
+  - Updating/deleting a card: constrain by both `cards.id` and an owned deck (e.g. `inArray(cards.deckId, db.select({ id: decks.id }).from(decks).where(eq(decks.userId, userId)))`), or fetch-and-verify first.
+  - Moving a card to another deck: verify the user owns **both** decks.
+- Never query `cards` or `decks` without a user scope, never add "list all" queries, and never use `findFirst`/`findMany` by `id` alone.
+- When a resource is not found or not owned, behave identically (return 404 / `notFound()`) so existence of other users' data is not leaked.
+- **All data fetching and mutations must go through helper functions in the `src/lib/db/queries/` directory** (e.g. [decks.ts](mdc:src/lib/db/queries/decks.ts)). Server Components, Server Actions, and Route Handlers must never call `getDb()` or build Drizzle queries (`db.select`, `db.insert`, `db.update`, `db.delete`, `db.query`) inline; they only call these query helpers.
+  - Organize helpers by table/domain, one file per area (`queries/decks.ts`, `queries/cards.ts`, ...). Each file starts with `import "server-only";`.
+  - Every helper takes `userId` as its **first, required** parameter so it is impossible to call without scoping, e.g. `getDeckWithCards(userId, deckId)`, `insertDeck(userId, data)`, `updateCard(userId, cardId, data)`.
+  - The user-scoping and ownership checks described above (`eq(decks.userId, userId)`, deck-ownership verification for cards) live **inside** the helpers, so callers cannot forget them. Callers pass `userId` obtained from `auth()`; helpers never call `auth()` themselves.
+  - Helpers return only the fields the UI needs, and return `null`/an empty result when a resource is missing or not owned (identical in both cases).
+  - Before writing new data access code, check `src/lib/db/queries/` for an existing helper and reuse or extend it instead of duplicating queries.
+
+## Validation
+
+- Validate all input on the server (e.g. with zod) in every Server Action and Route Handler, even if the client form also validates.
+- Server Actions are public HTTP endpoints: authenticate and authorize inside each one, every time.
+
+## File storage (Neon Object Storage, [storage.ts](mdc:src/lib/storage.ts))
+
+- The bucket is shared, so scope object keys by user, e.g. `${userId}/...`, and verify the key prefix matches the session `userId` before any read, delete, or presigned URL generation.
+- Never accept a raw storage key from the client and use it unchecked. Never return public/presigned URLs for objects the user does not own.
+- Keep presigned URLs short-lived.
+
+## Other rules
+
+- Do not log, return, or serialize other users' data or sensitive fields. Return only the fields the UI needs.
+- Debug/health/admin endpoints must not leak data or infrastructure details to unauthenticated users; protect them or return minimal info (e.g. `{ ok: true }`).
+- New API routes and pages are **private by default**. Only the homepage (`/`) and intentionally public pages may skip auth, and that must be explicit.
+- Never use the Clerk secret key, `CLERK_SECRET_KEY`, or the Backend API (`clerkClient`) in client code. Do not use `clerkClient` to read other users' data unless an explicit admin feature is requested.
+- Do not add a code path that bypasses scoping "for convenience" (admin flags, debug params, shared decks) unless explicitly requested, and then model it explicitly in the schema.

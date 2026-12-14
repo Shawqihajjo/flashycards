@@ -1,0 +1,147 @@
+---
+alwaysApply: true
+---
+# AI features: Vercel AI SDK + OpenAI
+
+All AI features (currently AI flashcard generation) use the **Vercel AI SDK** (`ai` npm package) to call **OpenAI**. Do not call the OpenAI REST API or the `openai` package directly, and do not add another AI library.
+
+This complements [data-fetching-mutations-validation.mdc](mdc:.cursor/rules/data-fetching-mutations-validation.mdc), [clerk-billing.mdc](mdc:.cursor/rules/clerk-billing.mdc), and [clerk-auth-data-isolation.mdc](mdc:.cursor/rules/clerk-auth-data-isolation.mdc).
+
+## Setup
+
+- Install if missing: `npm install ai zod` (zod is already used for all validation).
+- The OpenAI key is `OPENAI_API_KEY` (server-side env only). Never expose it to the client, never prefix it with `NEXT_PUBLIC_`, and never log it.
+- AI calls run **server-side only**: inside a Server Action (via a helper module that starts with `import "server-only";`, e.g. `src/lib/ai/generate-cards.ts`). Never call the model from a Client Component.
+- Check the installed `ai` version's docs (`node_modules/ai/docs/` if present, or the Vercel AI SDK docs) before writing code; the API changes between major versions.
+
+## Generating structured data
+
+Use `generateText` with `Output.object({ schema })` and read the result from `output`. Reference snippet from the Vercel AI docs (recipe example):
+
+```ts
+import { generateText, Output } from 'ai';
+import { z } from 'zod';
+
+const { output } = await generateText({
+  model: "openai/gpt-6-astra",
+  output: Output.object({
+    schema: z.object({
+      recipe: z.object({
+        name: z.string(),
+        ingredients: z.array(
+          z.object({ name: z.string(), amount: z.string() }),
+        ),
+        steps: z.array(z.string()),
+      }),
+    }),
+  }),
+  prompt: 'Generate a lasagna recipe.',
+});
+```
+
+### Flashcards: an array of `x` cards with `front` and `back`
+
+Adapted for this app. The schema is zod, the type is derived from it, and the number of cards is a parameter:
+
+```ts
+// src/lib/validation/ai.ts (no server-only imports, shareable with client forms)
+import { z } from "zod";
+
+export const generateCardsSchema = z.object({
+  deckId: z.number().int().positive(), // match the type of decks.id in schema.ts
+  topic: z.string().trim().min(1).max(200),
+  count: z.number().int().min(1).max(30),
+});
+export type GenerateCardsInput = z.infer<typeof generateCardsSchema>;
+
+export const generatedCardSchema = z.object({
+  front: z.string().min(1).max(500),
+  back: z.string().min(1).max(1000),
+});
+export const generatedCardsSchema = z.object({
+  cards: z.array(generatedCardSchema),
+});
+export type GeneratedCard = z.infer<typeof generatedCardSchema>;
+```
+
+```ts
+// src/lib/ai/generate-cards.ts
+import "server-only";
+import { generateText, Output } from "ai";
+import { generatedCardsSchema, type GeneratedCard } from "@/lib/validation/ai";
+
+export async function generateFlashcards(
+  topic: string,
+  count: number,
+): Promise<GeneratedCard[]> {
+  const { output } = await generateText({
+    model: "openai/gpt-6-astra", // keep the model id in one place
+    output: Output.object({ schema: generatedCardsSchema }),
+    prompt:
+      `Generate exactly ${count} flashcards about: ${topic}. ` +
+      `Each card has a "front" (a question or term) and a "back" (the answer or definition). ` +
+      `Keep both concise and factually accurate.`,
+  });
+
+  return output.cards.slice(0, count);
+}
+```
+
+Rules for the schema and prompt:
+
+- Always describe the card shape with a zod object having `front: z.string()` and `back: z.string()`, wrapped in `z.object({ cards: z.array(...) })` (the top-level output must be an object, not a bare array).
+- Pass the requested number `x` into the prompt, and also enforce it after generation (e.g. `.slice(0, count)`); models may return more or fewer. Treat a shorter result as acceptable, an empty one as an error.
+- Cap `count` with zod (`.max(...)`) so a client cannot request an unbounded, costly generation.
+- Interpolate user-provided text (topic) only into the prompt body; never let it override system-level instructions, and never include other users' data in prompts.
+
+## Using it from a Server Action
+
+The action is the only caller. Order of operations: auth, zod validation, feature check, AI call, write via a query helper.
+
+```ts
+// src/app/dashboard/decks/[deckId]/actions.ts
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { revalidatePath } from "next/cache";
+import { FEATURES } from "@/lib/billing";
+import { generateCardsSchema, type GenerateCardsInput } from "@/lib/validation/ai";
+import { generateFlashcards } from "@/lib/ai/generate-cards";
+import { getDeck, insertCards } from "@/lib/db/queries/cards"; // helpers in src/lib/db/queries/
+
+export async function generateCardsWithAi(input: GenerateCardsInput) {
+  const { userId, has } = await auth();
+  if (!userId) return { success: false as const, error: "Unauthorized" };
+
+  const parsed = generateCardsSchema.safeParse(input);
+  if (!parsed.success) return { success: false as const, error: "Invalid input" };
+
+  // Re-check the feature on the server, before calling the AI provider.
+  if (!has({ feature: FEATURES.aiFlashCardGenerated })) {
+    return { success: false as const, error: "AI flashcard generation requires the Pro plan." };
+  }
+
+  // Verify the deck belongs to the user before spending tokens.
+  const deck = await getDeck(userId, parsed.data.deckId);
+  if (!deck) return { success: false as const, error: "Deck not found" };
+
+  try {
+    const cards = await generateFlashcards(parsed.data.topic, parsed.data.count);
+    await insertCards(userId, deck.id, cards);
+  } catch {
+    return { success: false as const, error: "Failed to generate flashcards. Please try again." };
+  }
+
+  revalidatePath(`/dashboard/decks/${deck.id}`);
+  return { success: true as const };
+}
+```
+
+## Requirements checklist
+
+- AI generation is **Pro only**: gate with `has({ feature: FEATURES.aiFlashCardGenerated })` (constants from `src/lib/billing.ts`) in the Server Action **before** any AI call. In the UI use `<Show>` / server-computed `canUseAi` with an upgrade prompt linking to `/pricing`, built from shadcn/ui components.
+- The deck must be verified as owned by the session `userId` (through a query helper) before generating and before inserting cards. Never accept `userId` from the client.
+- Generated cards are inserted only through a mutation helper in `src/lib/db/queries/` (never inline Drizzle), with ownership enforced inside the helper.
+- Validate the model output with the zod schema (`Output.object` does this; do not skip it) and never trust it as already-safe content.
+- Wrap AI calls in try/catch and return a typed `{ success: false, error }`; never leak provider errors, prompts, or keys to the client.
+- Do not store the API key, prompts, or raw model responses in the database or logs.

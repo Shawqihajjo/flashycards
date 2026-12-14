@@ -1,0 +1,125 @@
+---
+description: Clerk Billing for subscriptions, payments, plans, and feature gating (free_user, pro; 3_decks_limit, unlimited_decks, ai_flash_card_generated)
+alwaysApply: true
+---
+# Billing: Clerk Billing only (B2C), plan and feature gating
+
+All subscriptions and payments are handled by **Clerk Billing for B2C SaaS** (individual users, not organizations). Do not integrate Stripe directly, add another billing/payment library, build custom checkout/subscription UI, or store plan/subscription state in our own database. Clerk is the source of truth; Stripe is used by Clerk only as the payment processor.
+
+This complements [clerk-auth-data-isolation.mdc](mdc:.cursor/rules/clerk-auth-data-isolation.mdc), [shadcn-ui.mdc](mdc:.cursor/rules/shadcn-ui.mdc), and [data-fetching-mutations-validation.mdc](mdc:.cursor/rules/data-fetching-mutations-validation.mdc).
+
+## Plans and features
+
+Plans (user plans, managed in the Clerk Dashboard under Subscription plans > Plans for Users):
+
+| Plan slug   | Description        |
+| ----------- | ------------------ |
+| `free_user` | Free tier (default) |
+| `pro`       | Paid tier           |
+
+Features (use these exact slugs; never invent or rename them in code):
+
+| Feature slug              | Meaning                                           |
+| ------------------------- | ------------------------------------------------- |
+| `3_decks_limit`           | User is limited to a maximum of 3 decks (free)    |
+| `unlimited_decks`         | User can create an unlimited number of decks (pro) |
+| `ai_flash_card_generated` | User can generate flashcards with AI (pro)        |
+
+- Keep the slugs in one place, e.g. `src/lib/billing.ts` (no `server-only` import, so client code may share it), exporting `as const` objects, and reference those constants instead of repeating string literals:
+
+```ts
+export const PLANS = { free: "free_user", pro: "pro" } as const;
+export const FEATURES = {
+  decksLimit: "3_decks_limit",
+  unlimitedDecks: "unlimited_decks",
+  aiFlashCardGenerated: "ai_flash_card_generated",
+} as const;
+export const FREE_DECK_LIMIT = 3;
+```
+
+- **Prefer checking Features over Plans.** Gate behavior on the feature (`has({ feature: ... })`), not on the plan name, so plan composition can change in the Dashboard without code changes. Use `has({ plan: ... })` only when the check is truly about the plan itself.
+- A user without `unlimited_decks` is treated as limited to `FREE_DECK_LIMIT` (3) decks.
+
+## Pricing page
+
+- Show plans with Clerk's `<PricingTable />` from `@clerk/nextjs`. Do not build a custom pricing table or checkout.
+- Put it on a dedicated route, `src/app/pricing/page.tsx` (public, so it may skip the auth check; say so explicitly). Layout wrappers must use Tailwind utility classes, not inline `style` objects:
+
+```tsx
+import { PricingTable } from "@clerk/nextjs";
+
+export default function PricingPage() {
+  return (
+    <main className="mx-auto max-w-3xl px-4">
+      <PricingTable />
+    </main>
+  );
+}
+```
+
+- Sign in/up triggers stay shadcn `Button`s in modals per the shadcn rule; `<PricingTable />` and other Clerk billing components are Clerk-provided and are the allowed exception to the shadcn-only rule.
+- Link upgrade calls-to-action to `/pricing` using shadcn `Button` (e.g. with `asChild` + `next/link`).
+
+## Enforcing access: server first
+
+UI gating is only for UX. **Authorization must always be enforced on the server.**
+
+### Server Components and pages: `has()`
+
+`has()` comes from `auth()` (async) in `@clerk/nextjs/server`. Wrap async server components that call `auth()` in `<Suspense>` when the page requires it.
+
+```tsx
+import { auth } from "@clerk/nextjs/server";
+import { FEATURES } from "@/lib/billing";
+
+const { userId, has } = await auth();
+if (!userId) redirect("/");
+const canUseAi = has({ feature: FEATURES.aiFlashCardGenerated });
+```
+
+Compute booleans on the server and pass them to Client Components as props (e.g. `canUseAi`, `canCreateUnlimitedDecks`). Do not use `useAuth`/`useUser`/`has` on the client to make authorization decisions.
+
+### Server Actions and Route Handlers: always re-check
+
+Every Server Action or Route Handler that is plan/feature-restricted must check `has()` itself after verifying `userId`, before doing any work (a hidden button is not protection):
+
+- **Creating a deck:** if `!has({ feature: FEATURES.unlimitedDecks })`, count the user's existing decks via a query helper (e.g. `countDecks(userId)` in `src/lib/db/queries/decks.ts`) and reject when the count is `>= FREE_DECK_LIMIT`. Return a typed error result such as `{ success: false, error: "Deck limit reached. Upgrade to Pro for unlimited decks." }`.
+- **AI flashcard generation:** if `!has({ feature: FEATURES.aiFlashCardGenerated })`, return `{ success: false, error: "AI flashcard generation requires the Pro plan." }` before calling any AI provider.
+- Do the limit check and the insert close together (ideally in the same query helper/transaction) so concurrent requests cannot exceed the limit.
+- Counting helpers follow the usual rules: live in `src/lib/db/queries/`, take `userId` first, and are scoped to the user.
+- Never accept plan/feature/limit values from the client (props, form fields, action arguments). Derive them from `auth()` on the server.
+
+### Gating UI: `<Show>`
+
+Use Clerk's `<Show>` from `@clerk/nextjs` to conditionally render UI, with a `fallback` (typically an upgrade prompt linking to `/pricing`, built from shadcn components):
+
+```tsx
+import { Show } from "@clerk/nextjs";
+
+<Show
+  when={{ feature: "ai_flash_card_generated" }}
+  fallback={<UpgradePrompt />}
+>
+  <GenerateWithAiButton />
+</Show>
+```
+
+- `when` accepts `{ plan: "pro" }` or `{ feature: "..." }`. Use the constants from `src/lib/billing.ts`.
+- Inline `has()` on the server is preferred when the decision also affects data or props; `<Show>` is fine for purely presentational gating.
+- The fallback/upgrade prompt must be composed from shadcn/ui components (e.g. `Alert`, `Card`, `Button`), never custom UI.
+- Disable or replace restricted controls (e.g. the "New deck" button at the free limit, the AI generate button) with an upgrade prompt, and still rely on the server-side check above.
+
+## Do not
+
+- Do not create custom subscription, checkout, payment-method, or invoice UI; use Clerk's billing components (`<PricingTable />`, `<UserProfile />` billing tab) instead.
+- Do not add a `plan`/`subscription`/`isPro` column to our tables or sync plan state via webhooks to a custom table for gating; ask `has()` instead.
+- Do not read plan data from `currentUser()` metadata or the client; use `has()`.
+- Do not call the Clerk Backend API (`clerkClient`) for billing/gating decisions in normal request flows.
+- Do not hardcode plan/feature slugs outside `src/lib/billing.ts`, and do not add new plans/features in code without them existing in the Clerk Dashboard first (ask the user to create them).
+- Do not trust "has pro" state passed from the client in Server Actions.
+
+## Notes
+
+- Plans and features are created and priced in the Clerk Dashboard (Billing settings and Subscription plans). Development instances use Clerk's development payment gateway; production needs a separate Stripe account connected in the Dashboard.
+- `has()` is a server-side helper on the `auth()` object; `<Show>` is the component equivalent for rendering.
+- If Clerk billing components or APIs change, check the Clerk docs for the installed `@clerk/nextjs` version rather than relying on memory.
